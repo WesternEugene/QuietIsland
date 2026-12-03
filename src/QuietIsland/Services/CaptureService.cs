@@ -14,37 +14,60 @@ using ZXing.Common;
 namespace QuietIsland.Services;
 
 public sealed record CaptureResult(BitmapSource Image, Rectangle Bounds);
-public sealed class CaptureService(DesktopState state)
+public sealed partial class CaptureService(DesktopState state)
 {
     public async Task<CaptureResult?> SelectAsync(bool color = false, bool annotate = false, CancellationToken token = default)
+        => await SelectAsync(color, annotate, token, null);
+
+    internal Task<CaptureResult?> SelectAsync(bool color, bool annotate, CancellationToken token, Windows.CaptureSelectionOptions? options)
+    {
+        if (!color && options != null && RegionCaptureProcess.CreateStartInfo() is { } startInfo)
+            return RegionCaptureProcess.SelectAsync(startInfo, annotate, options, token);
+        return SelectInWindowAsync(color, annotate, token, options);
+    }
+
+    internal static async Task<CaptureResult?> SelectInWindowAsync(bool color, bool annotate, CancellationToken token,
+        Windows.CaptureSelectionOptions? options, int? ownerProcessId = null)
     {
         await Task.Delay(60, token);
         var bounds = System.Windows.Forms.SystemInformation.VirtualScreen;
-        var windows = color ? [] : CaptureWindows.SnapshotTargets();
-        var image = Screen(bounds);
+        var windows = color || options?.PickWindows == false ? [] : CaptureWindows.SnapshotTargets(ownerProcessId: ownerProcessId);
+        var image = options?.Transparent == true ? EmptySelectionSource(bounds) : Screen(bounds, options?.IncludeCursor == true);
         token.ThrowIfCancellationRequested();
-        var window = new Windows.SelectionWindow(image, bounds, color, annotate, windows.Select(x => x.Bounds).ToArray(), windows.Select(x => x.ActivationBounds).ToArray());
+        var frames = windows.Select(x => x.Bounds).ToArray();
+        var activationAreas = windows.Select(x => x.ActivationBounds).ToArray();
+        var window = options == null
+            ? new Windows.SelectionWindow(image, bounds, color, annotate, frames, activationAreas)
+            : new Windows.SelectionWindow(image, bounds, color, annotate, frames, activationAreas, options);
         using var registration = token.Register(() => window.Dispatcher.BeginInvoke(window.CancelSelection));
         return window.ShowDialog() == true ? window.Result : null;
+    }
+
+    internal static BitmapSource EmptySelectionSource(Rectangle bounds)
+    {
+        var stride = (bounds.Width + 7) / 8;
+        var source = BitmapSource.Create(bounds.Width, bounds.Height, 96, 96, PixelFormats.Indexed1,
+            BitmapPalettes.BlackAndWhite, new byte[checked(stride * bounds.Height)], stride);
+        source.Freeze();
+        return source;
     }
     public async Task<string> SaveAndCopyAsync(BitmapSource image)
     {
         var path = NewPath(".png");
         await Task.Run(() => SavePng(image, path));
-        for (var attempt = 0; ; attempt++)
-        {
-            try { System.Windows.Clipboard.SetImage(image); return path; }
-            catch (ExternalException error)
-            {
-                if (attempt >= 4) throw new InvalidOperationException("Снимок сохранён: " + path + ". Не удалось скопировать: буфер обмена занят.", error);
-                await Task.Delay(60);
-            }
-        }
+        try { await CopyImageAsync(image); return path; }
+        catch (ExternalException error) { throw new InvalidOperationException("Снимок сохранён: " + path + ". Буфер обмена занят.", error); }
     }
-    public static BitmapSource Screen(Rectangle bounds)
+    public static BitmapSource Screen(Rectangle bounds) => Screen(bounds, includeCursor: false);
+
+    internal static BitmapSource Screen(Rectangle bounds, bool includeCursor)
     {
         using var bitmap = new Bitmap(bounds.Width, bounds.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using (var graphics = Graphics.FromImage(bitmap)) graphics.CopyFromScreen(bounds.Location, System.Drawing.Point.Empty, bounds.Size);
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.CopyFromScreen(bounds.Location, System.Drawing.Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
+            if (includeCursor) DrawCursor(graphics, bounds);
+        }
         return FromBitmap(bitmap);
     }
     public static BitmapSource FromBitmap(Bitmap bitmap)

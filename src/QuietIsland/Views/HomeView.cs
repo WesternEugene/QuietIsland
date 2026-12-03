@@ -97,10 +97,12 @@ public sealed class HomeView : IslandView
             if (menu.Items.Count > 0) menu.Items.Add(new Separator());
             menu.Items.Add(hide); button.ContextMenu = menu;
         }
-        var shot = Tool("shot", "Область", () => window.ScreenshotAsync("shot")); CapturePreference(shot);
-        shot.ToolTip = "Снимок области · правая кнопка: скрытие чёлки";
-        var screenShot = Tool("screen", "Весь экран", window.ScreenshotFullAsync); CapturePreference(screenShot);
-        screenShot.ToolTip = "Снимок экрана · правая кнопка: скрытие чёлки";
+        var shot = Tool("shot", "Область", () => window.ScreenshotAsync("shot"));
+        shot.ContextMenu = ScreenshotMenu.Create(window); CapturePreference(shot);
+        shot.ToolTip = "Снимок области · правая кнопка: режимы снимка";
+        var screenShot = Tool("screen", "Весь экран", window.ScreenshotFullAsync);
+        screenShot.ContextMenu = ScreenshotMenu.Create(window); CapturePreference(screenShot);
+        screenShot.ToolTip = "Снимок экрана · правая кнопка: режимы снимка";
         Tool("ocr", "Текст с экрана", () => window.ScreenshotAsync("ocr"));
         Tool("qr", "QR-код", () => window.ScreenshotAsync("qr"));
         Tool("color", "Пипетка", () => window.ScreenshotAsync("color"));

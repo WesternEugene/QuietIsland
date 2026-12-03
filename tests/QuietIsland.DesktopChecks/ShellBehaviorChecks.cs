@@ -18,7 +18,6 @@ internal static class ShellBehaviorChecks
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
     [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr handle, int id, uint modifiers, uint key);
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr handle, int id);
-    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr handle, uint message, IntPtr wParam, IntPtr lParam);
     internal static async Task RunAsync(Func<string, Func<Task>, Task> check)
     {
         using var context = new IslandContext(Path.Combine(Path.GetTempPath(), "quiet-shell-checks-" + Guid.NewGuid().ToString("N")));
@@ -150,49 +149,34 @@ internal static class ShellBehaviorChecks
             finally { selector.Close(); }
             return Task.CompletedTask;
         });
-        await check("escape_closes_annotation_text_dialog_and_entire_capture", () =>
+        await check("escape_aborts_capture_while_typing_annotation", () =>
         {
-            var image = BitmapSource.Create(20, 20, 96, 96, PixelFormats.Bgra32, null, new byte[1600], 80); image.Freeze();
-            var previousMain = Application.Current.MainWindow;
-            var main = new MainWindow(context, true); Application.Current.MainWindow = main;
-            var selector = new SelectionWindow(image, new System.Drawing.Rectangle(0, 0, 20, 20), false, true, []);
-            Exception? failure = null; var textDialogClosed = false;
-            var deadline = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-            void Cleanup()
-            {
-                foreach (var dialog in Application.Current.Windows.Cast<Window>().Where(x => x.IsVisible && x.Title == "Подпись на снимке").ToArray()) dialog.Close();
-                selector.Close();
-            }
-            deadline.Tick += (_, _) => { failure ??= new InvalidOperationException("Escape did not unwind the nested capture dialog."); deadline.Stop(); Cleanup(); };
+            const int width = 240, height = 150;
+            var image = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, new byte[width * height * 4], width * 4);
+            image.Freeze();
+            var selector = new SelectionWindow(image, new System.Drawing.Rectangle(0, 0, width, height), false, true, []);
+            Exception? failure = null;
             selector.Loaded += (_, _) => selector.Dispatcher.BeginInvoke(() =>
             {
-                var editor = Field<object>(selector, "editor");
-                selector.Dispatcher.BeginInvoke(() =>
-                {
-                    var dialog = Application.Current.Windows.Cast<Window>().Single(x => x.IsVisible && x.Title == "Подпись на снимке");
-                    try
-                    {
-                        Require(ReferenceEquals(dialog.Owner, selector), "The annotation text dialog is not owned by the capture selector.");
-                        var handle = new WindowInteropHelper(dialog).Handle;
-                        Require(PostMessage(handle, 0x100, new IntPtr(0x1B), new IntPtr(1)), "Cannot deliver Escape to the annotation dialog.");
-                        PostMessage(handle, 0x101, new IntPtr(0x1B), new IntPtr(unchecked((int)0xC0000001)));
-                    }
-                    catch (Exception error) { failure = error; Cleanup(); }
-                }, DispatcherPriority.ApplicationIdle);
                 try
                 {
-                    editor.GetType().GetMethod("AddText", Private, null, [typeof(Point)], null)!.Invoke(editor, [new Point(2, 2)]);
-                    textDialogClosed = true;
+                    var editor = Field<object>(selector, "editor");
+                    Call(editor, "SetTool", "text");
+                    Call(editor, "StartText", new Point(12, 12), -1);
+                    var input = Field<TextBox>(editor, "textInput");
+                    input.Text = "Подпись";
+                    var key = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(selector)!, Environment.TickCount, Key.Escape)
+                    {
+                        RoutedEvent = Keyboard.PreviewKeyDownEvent
+                    };
+                    input.RaiseEvent(key);
+                    Require(!selector.IsVisible && selector.Result == null, "Escape left the selector open while editing text.");
                 }
-                catch (Exception error) { failure ??= error; selector.Close(); }
+                catch (Exception error) { failure = error; }
+                finally { selector.Close(); }
             }, DispatcherPriority.ApplicationIdle);
-            try
-            {
-                deadline.Start(); selector.ShowDialog();
-                if (failure != null) throw failure;
-                Require(textDialogClosed && selector.Result == null && !Application.Current.Windows.Cast<Window>().Any(x => x.IsVisible && x.Title == "Подпись на снимке"), "One Escape left part of the capture session open.");
-            }
-            finally { deadline.Stop(); Cleanup(); Application.Current.MainWindow = previousMain; main.Close(); }
+            try { selector.ShowDialog(); if (failure != null) throw failure; }
+            finally { selector.Close(); }
             return Task.CompletedTask;
         });
         await check("maximized_snap_activates_from_title_bar_only", () =>

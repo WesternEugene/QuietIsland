@@ -69,6 +69,7 @@ public class AppSettings
     public string AudioOutputId { get; set; } = "";
     public string MicrophoneId { get; set; } = "";
     public string CaptureFolder { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Quiet Island");
+    public ScreenshotOptions Screenshots { get; set; } = new();
     public string FfmpegPath { get; set; } = "ffmpeg";
     public int RecordingFps { get; set; } = 30;
     public bool RecordingHighQuality { get; set; } = true;
@@ -92,6 +93,7 @@ public class AppSettings
     public string ObsPasswordEncrypted { get; set; } = "";
     public void NormalizeAppearance()
     {
+        Screenshots ??= new();
         string[] tabs = ["home", "clipboard", "shelf", "tools", "ai", "notes", "weather", "control"];
         HeaderTabs = (HeaderTabs ?? []).Where(tabs.Contains).Distinct().ToList();
         static double Limit(double value, double min, double max, double fallback) => double.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;

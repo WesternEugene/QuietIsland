@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
@@ -11,6 +12,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Markup;
 using System.Xml.Linq;
 using QuietIsland;
+using QuietIsland.Models;
 using QuietIsland.Services;
 using QuietIsland.Windows;
 
@@ -27,6 +29,11 @@ internal static class CaptureChecks
         {
             Console.WriteLine("CAPTURE " + name);
             await check(name, assertion);
+        }
+        if (Environment.GetEnvironmentVariable("QUIET_ISLAND_NATIVE_CAPTURE_CHECK") == "1")
+        {
+            await Check("native_capture_desktop_area_uses_no_helper", NativeCaptureDesktopAreaAsync);
+            await Check("native_capture_desktop_scrolls_and_stitches", NativeScrollCaptureAsync);
         }
         using var context = new IslandContext(Path.Combine(Path.GetTempPath(), "quiet-island-capture-" + Guid.NewGuid().ToString("N")));
         context.Settings.CaptureFolder = Path.Combine(context.State.DirectoryPath, "captures");
@@ -49,6 +56,57 @@ internal static class CaptureChecks
         });
         var desktop = new System.Drawing.Rectangle(-80, -20, 120, 80);
         System.Drawing.Rectangle[] windows = [new(-60, -10, 40, 30), new(-100, -40, 100, 90)];
+        await Check("capture_region_pointer_reuses_frame_and_lens", () =>
+        {
+            var selector = new SelectionWindow(image, desktop, false, true, [windows[0]]);
+            try
+            {
+                Layout(selector, 240, 160);
+                Call(selector, "Move", new Point(50, 30));
+                var shade = Field<FrameworkElement>(selector, "dim");
+                var loupeImage = Field<Image>(selector, "zoom");
+                var mask = Field<System.Windows.Rect[]>(shade, "bounds").ToArray();
+                var lens = (BitmapSource)loupeImage.Source;
+                var lensPixel = Pixel(lens, 0, 0);
+                Call(selector, "Move", new Point(62, 30));
+                Require(mask.SequenceEqual(Field<System.Windows.Rect[]>(shade, "bounds")),
+                    "Moving inside one window changed the desktop dimming strips.");
+                Require(ReferenceEquals(lens, loupeImage.Source), "The loupe replaced its bitmap during movement.");
+                Require(!lensPixel.SequenceEqual(Pixel(lens, 0, 0)), "The reusable loupe did not refresh its pixels.");
+                Require(selector.Cursor == Cursors.Arrow && Field<Canvas>(selector, "overlay").Cursor == null,
+                    "Region selection overrides the normal pointer.");
+                Require(!Field<ContextMenu>(selector, "captureOptionsMenu").Items.OfType<MenuItem>()
+                    .Any(item => Equals(item.Header, "Перекрестие")), "Region selection still offers pointer guide lines.");
+            }
+            finally { selector.Close(); }
+            return Task.CompletedTask;
+        });
+        await Check("capture_region_pointer_stamp_uses_windows_cursor", () =>
+        {
+            var selector = new SelectionWindow(image, desktop, false, true, [windows[0]]);
+            try
+            {
+                Layout(selector, 240, 160);
+                var editor = Field<object>(selector, "editor");
+                Call(editor, "SetTool", "cursor");
+                var tool = Enum.Parse(editor.GetType().GetNestedType("Tool", BindingFlags.NonPublic)!, "Cursor");
+                var click = new Point(44, 30);
+                Call(editor, "AddStamp", tool, click);
+                var marks = Field<System.Collections.IList>(editor, "marks");
+                Require(marks.Count == 1, "A pointer stamp was not added.");
+                var mark = marks[0]!;
+                var texture = mark.GetType().GetProperty("Texture", Private)!.GetValue(mark) as BitmapSource;
+                Require(texture != null, "The stamp does not contain the Windows pointer bitmap.");
+                var bounds = (Rect)mark.GetType().GetProperty("Bounds")!.GetValue(mark)!;
+                var hotspot = (Vector)mark.GetType().GetProperty("CursorHotspot", Private)!.GetValue(mark)!;
+                Require(bounds.Size == new Size(texture!.PixelWidth, texture.PixelHeight) && bounds.TopLeft + hotspot == click,
+                    "The pointer stamp changed its native size or placed its hot spot away from the click.");
+                Require(Field<Grid>(editor, "drawing").Cursor == Cursors.Arrow, "The pointer tool shows a crosshair.");
+                Require(!EqualPixels(image, (BitmapSource)Call(editor, "Export")!), "The pointer stamp was omitted from the image.");
+            }
+            finally { selector.Close(); }
+            return Task.CompletedTask;
+        });
         await Check("window_hover_respects_stacking_and_negative_screen_origin", () =>
         {
             var selector = new SelectionWindow(image, desktop, false, true, windows);
@@ -321,6 +379,10 @@ internal static class CaptureChecks
                 var saved = new BitmapImage(); saved.BeginInit(); saved.CacheOption = BitmapCacheOption.OnLoad; saved.UriSource = new Uri(files[0]); saved.EndInit();
                 Require(EqualPixels(image, saved), "Saved PNG differs from the selected image.");
                 Require(Clipboard.ContainsImage() && EqualPixels(image, Clipboard.GetImage()!), "Clipboard image differs from the saved screenshot.");
+                context.State.Save();
+                var reopened = new DesktopState(context.State.DirectoryPath);
+                Require(reopened.Data.Settings.Screenshots.LastRegion == new ScreenshotRegion(-80, 20, 120, 80),
+                    "The last screenshot region did not survive reloading settings.");
                 var fileCount = files.Length;
                 typeof(MainWindow).GetProperty("SelectionForChecks", Private)!.SetValue(main,
                     (Func<bool, Task<CaptureResult?>>)(_ => Task.FromResult<CaptureResult?>(null)));
@@ -338,6 +400,27 @@ internal static class CaptureChecks
                         catch (ExternalException) when (attempt < 7) { await Task.Delay(80); }
                     }
             }
+        });
+        await Check("native_screenshot_honours_image_format_and_save_action", async () =>
+        {
+            using var formatContext = new IslandContext(Path.Combine(Path.GetTempPath(), "island-screenshot-format-" + Guid.NewGuid().ToString("N")));
+            formatContext.Settings.CaptureFolder = Path.Combine(formatContext.State.DirectoryPath, "captures");
+            formatContext.Settings.Screenshots.Format = ScreenshotFormat.Jpeg;
+            formatContext.Settings.Screenshots.AfterCapture = ScreenshotActions.Save;
+            var main = new MainWindow(formatContext, true);
+            typeof(MainWindow).GetProperty("SelectionForChecks", Private)!.SetValue(main,
+                (Func<bool, Task<CaptureResult?>>)(_ => Task.FromResult<CaptureResult?>(new(image, new System.Drawing.Rectangle(0, 0, image.PixelWidth, image.PixelHeight)))));
+            try
+            {
+                await main.ScreenshotAsync("shot");
+                var path = Directory.GetFiles(formatContext.Settings.CaptureFolder).Single();
+                Require(Path.GetExtension(path) == ".jpg", "The JPEG selection did not affect the saved filename.");
+                using var output = File.OpenRead(path);
+                var saved = new JpegBitmapDecoder(output, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad).Frames[0];
+                Require(saved.PixelWidth == image.PixelWidth && saved.PixelHeight == image.PixelHeight,
+                    "The selected save format changed the screenshot dimensions.");
+            }
+            finally { main.Close(); }
         });
         await Check("uncommitted_redaction_cannot_be_captured", () =>
         {
@@ -372,7 +455,7 @@ internal static class CaptureChecks
         });
         await Check("release_version_is_visible_in_updates", () =>
         {
-            Require(context.Updates.CurrentVersionText == "1.5.1", "The updates UI does not display 1.5.1.");
+            Require(context.Updates.CurrentVersionText == "1.5.2", "The updates UI does not display 1.5.2.");
             return Task.CompletedTask;
         });
         await Check("capture_toolbar_fits_and_renders_with_application_styles", () =>
@@ -382,7 +465,7 @@ internal static class CaptureChecks
             var content = new StackPanel();
             content.Children.Add(new Border { Background = new SolidColorBrush(Color.FromRgb(232, 234, 238)), Padding = new Thickness(18, 14, 18, 14), Child = new TextBlock { Text = "Документ — пример окна", Foreground = Brushes.Black, FontSize = 16 } });
             content.Children.Add(new TextBlock { Text = "Разметка перед снимком", FontSize = 28, Foreground = Brushes.Black, Margin = new Thickness(32, 38, 32, 20) });
-            content.Children.Add(new TextBlock { Text = "Сначала дорисуйте нужное инструментами внизу.\nЗатем «Снимок» — клик по окну или выделение области.", Foreground = Brushes.DimGray, FontSize = 18, Margin = new Thickness(32, 0, 32, 0) });
+            content.Children.Add(new TextBlock { Text = "Добавьте пометки инструментами вверху.\nНажмите Tab, затем выделите область или кликните по окну.", Foreground = Brushes.DimGray, FontSize = 18, Margin = new Thickness(32, 0, 32, 0) });
             document.Child = content; Canvas.SetLeft(document, 140); Canvas.SetTop(document, 110); sample.Children.Add(document);
             sample.Measure(new Size(1280, 800)); sample.Arrange(new Rect(0, 0, 1280, 800)); sample.UpdateLayout();
             var source = new RenderTargetBitmap(1280, 800, 96, 96, PixelFormats.Pbgra32); source.Render(sample); source.Freeze();
@@ -415,6 +498,134 @@ internal static class CaptureChecks
             return Task.CompletedTask;
         });
     }
+
+    private static async Task NativeCaptureDesktopAreaAsync()
+    {
+        var oldHelpers = HelperProcessIds();
+        using var context = new IslandContext(Path.Combine(Path.GetTempPath(), "island-native-area-" + Guid.NewGuid().ToString("N")));
+        context.Settings.CaptureFolder = Path.Combine(context.State.DirectoryPath, "captures");
+        context.Settings.Screenshots.AfterCapture = ScreenshotActions.Save;
+        var main = new MainWindow(context, true);
+        var color = Color.FromRgb(31, 126, 164);
+        var fixture = new Window
+        {
+            Title = "Quiet Island · Проверка нативного снимка", Width = 480, Height = 350,
+            Topmost = true, WindowStartupLocation = WindowStartupLocation.CenterScreen, WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false, Content = new Border { Background = new SolidColorBrush(color) }
+        };
+        Task? pending = null;
+        try
+        {
+            fixture.Show();
+            await Task.Delay(150);
+            var start = fixture.PointToScreen(new Point(120, 110));
+            var end = fixture.PointToScreen(new Point(290, 220));
+            var probe = new System.Drawing.Rectangle((int)start.X + 3, (int)start.Y + 3, 1, 1);
+            var visible = Stopwatch.StartNew();
+            while (CapturePixel(CaptureService.Screen(probe), 0, 0) != color)
+            {
+                Require(visible.Elapsed < TimeSpan.FromSeconds(3), "The isolated test window was not visible before capturing.");
+                await Task.Delay(40);
+            }
+
+            pending = main.ScreenshotAsync("shot");
+            var deadline = Stopwatch.StartNew();
+            SelectionWindow? selector = null;
+            while (selector == null && !pending.IsCompleted && deadline.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                selector = Application.Current.Windows.OfType<SelectionWindow>().FirstOrDefault(window => window.IsVisible);
+                if (selector == null) await Task.Delay(30);
+            }
+            Require(selector != null, "Quiet Island did not open its own WPF screenshot selector.");
+            var overlay = Field<Canvas>(selector!, "overlay");
+            var from = overlay.PointFromScreen(start);
+            var to = overlay.PointFromScreen(end);
+            Call(selector!, "Down", from);
+            Call(selector!, "Move", to);
+            Call(selector!, "Up", to);
+            await pending.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var path = Directory.GetFiles(context.Settings.CaptureFolder, "*.png").Single();
+            using var stream = File.OpenRead(path);
+            var png = new PngBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad).Frames[0];
+            Require(Math.Abs(png.PixelWidth - (end.X - start.X)) <= 2 && Math.Abs(png.PixelHeight - (end.Y - start.Y)) <= 2,
+                "Native selection did not preserve the physical pixel dimensions of the drag.");
+            Require(CapturePixel(png, png.PixelWidth / 2, png.PixelHeight / 2) == color,
+                "The screenshot contains selection UI or the wrong pixels.");
+            Require(HelperProcessIds().IsSubsetOf(oldHelpers), "Capturing launched a ShareX process.");
+        }
+        finally
+        {
+            foreach (var window in Application.Current.Windows.OfType<SelectionWindow>().Where(window => window.IsVisible).ToArray())
+                window.Close();
+            fixture.Close();
+            main.Close();
+            if (pending != null) await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    private static Color CapturePixel(BitmapSource bitmap, int x, int y)
+    {
+        var pixel = new byte[4];
+        var bgra = new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
+        bgra.CopyPixels(new Int32Rect(x, y, 1, 1), pixel, 4, 0);
+        return Color.FromRgb(pixel[2], pixel[1], pixel[0]);
+    }
+
+    private static async Task NativeScrollCaptureAsync()
+    {
+        var rows = new StackPanel();
+        for (var index = 0; index < 27; index++)
+        {
+            var shade = Color.FromRgb((byte)(40 + index * 37 % 150), (byte)(55 + index * 71 % 150), (byte)(50 + index * 89 % 150));
+            rows.Children.Add(new Border
+            {
+                Height = 41 + index % 7, Background = new SolidColorBrush(shade),
+                Child = new TextBlock { Text = $"Тестовая строка прокрутки {index + 1}", Foreground = Brushes.White,
+                    Margin = new Thickness(18, 8, 0, 0), FontSize = 17 }
+            });
+        }
+        var viewer = new ScrollViewer
+        {
+            Content = rows, CanContentScroll = false, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        var fixture = new Window
+        {
+            Title = "Quiet Island · Проверка прокрутки", Width = 480, Height = 340,
+            Topmost = true, WindowStartupLocation = WindowStartupLocation.CenterScreen, WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false, Content = viewer
+        };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(24));
+        try
+        {
+            fixture.Show();
+            fixture.Activate();
+            await Task.Delay(180, deadline.Token);
+            var left = viewer.PointToScreen(new Point(18, 8));
+            var right = viewer.PointToScreen(new Point(viewer.ActualWidth - 18, viewer.ActualHeight - 8));
+            var bounds = System.Drawing.Rectangle.FromLTRB((int)left.X, (int)left.Y, (int)right.X, (int)right.Y);
+            var service = typeof(CaptureService).Assembly.GetType("QuietIsland.Services.ScrollingScreenshot", throwOnError: true)!;
+            var method = service.GetMethod("CaptureAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var capture = (Task<BitmapSource>)method.Invoke(null, [bounds, deadline.Token, 160, 35, null])!;
+            var stitched = await capture.WaitAsync(deadline.Token);
+            Require(viewer.VerticalOffset >= viewer.ScrollableHeight - 1, "The native capture stopped before the bottom of the fixture.");
+            Require(stitched.PixelWidth == bounds.Width && stitched.PixelHeight >= bounds.Height * 2,
+                "The native scrolling capture did not stitch the additional document rows.");
+        }
+        finally { fixture.Close(); }
+    }
+
+    private static HashSet<int> HelperProcessIds()
+    {
+        var ids = new HashSet<int>();
+        foreach (var process in Process.GetProcessesByName("ShareX"))
+        {
+            using (process) ids.Add(process.Id);
+        }
+        return ids;
+    }
+
 
     private static bool InDialog(SelectionWindow selector, Action gesture)
     {

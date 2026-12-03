@@ -1,347 +1,494 @@
+using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Ink;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using System.Windows.Shapes;
-using QuietIsland.Controls;
-using VectorPath = System.Windows.Shapes.Path;
 
 namespace QuietIsland.Windows;
 
-internal sealed class AnnotationEditor : ContentControl
+internal sealed partial class AnnotationEditor : ContentControl
 {
-    private readonly BitmapSource source;
+    private enum Tool
+    {
+        Capture, Move, Rectangle, Ellipse, Line, Arrow, Pen, Text, Speech, Step, Image, Clone, Emoji,
+        Cursor, Highlight, SmartErase, Soften, Pixelate, Redact, Magnify, Spotlight
+    }
+
+    private readonly record struct MarkStyle(Color Color, int Size, bool Filled = false);
+    private sealed record Mark(Tool Tool, Rect Bounds, MarkStyle Style)
+    {
+        internal bool ReverseX { get; init; }
+        internal bool ReverseY { get; init; }
+        internal string? Label { get; init; }
+        internal int Number { get; init; }
+        internal Stroke? Stroke { get; init; }
+        internal BitmapSource? Texture { get; init; }
+        internal Point? Sample { get; init; }
+        internal Vector CursorHotspot { get; init; }
+    }
+
+    private sealed record State(BitmapSource Source, Mark[] Marks);
+    private sealed class DrawingLayer(Action<DrawingContext> render) : FrameworkElement
+    {
+        protected override void OnRender(DrawingContext dc) => render(dc);
+    }
+
+    private const int HistoryLimit = 64;
+    private const long HistoryBitmapLimit = 160L * 1024 * 1024;
+    private BitmapSource source;
+    private readonly bool captureMode;
     private readonly Grid drawing;
-    private readonly Canvas shapes = new() { IsHitTestVisible = false };
-    private readonly InkCanvas ink = new();
-    private readonly Stack<Action> undo = new();
-    private readonly Dictionary<string, Button> tools = new();
-    private readonly Dictionary<Color, Button> colors = new();
-    private readonly WrapPanel palette = new();
-    private readonly ComboBox widths = new() { Width = 82, Margin = new Thickness(6, 0, 16, 0), ToolTip = "Толщина линии в пикселях снимка" };
-    private readonly Button undoButton = new() { ToolTip = "Отменить последнее действие (Ctrl+Z)" };
-    private readonly TextBlock hint = new() { FontSize = 12, Margin = new Thickness(0, 2, 0, 10), TextWrapping = TextWrapping.Wrap };
-    private Color color = Colors.OrangeRed;
-    private double thickness = 4;
-    private string mode = "select";
-    private Point? start;
-    private Shape? temporary;
+    private readonly DrawingLayer artwork;
+    private readonly DrawingLayer interaction;
+    private readonly Canvas textLayer = new();
+    private readonly InkCanvas ink = new() { Background = Brushes.Transparent, UseCustomCursor = true };
+    private readonly List<Mark> marks = [];
+    private readonly List<State> undo = [];
+    private readonly List<State> redo = [];
+    private readonly Dictionary<Tool, MarkStyle> styles = new();
+    private Tool mode;
+    private Tool lastAnnotationTool = Tool.Move;
+    private Point? start, end, cloneSample;
+    private Point moveOrigin;
+    private Mark? movingMark;
+    private int selected = -1;
+    private int resizeCorner = -1;
+    private bool moving, discardInk, openingFile;
+    private TextBox? textInput;
+    private Mark? copiedMark;
+    private string? clipboardTag;
+    private string emoji = "🙂";
 
     internal UIElement Toolbar { get; }
-    internal bool HasActiveGesture => temporary != null || ink.IsMouseCaptureWithin || ink.IsStylusCaptureWithin;
-    internal bool IsOptionsOpen => widths.IsDropDownOpen;
-    internal bool IsSelecting => mode == "select";
+    internal bool IsSelecting => captureMode && mode == Tool.Capture;
+    internal bool IsEditingText => textInput != null;
+    internal bool HasActiveGesture => start != null || moving || textInput != null || ink.IsMouseCaptureWithin || ink.IsStylusCaptureWithin;
+    internal bool IsOptionsOpen => optionsMenu?.IsOpen == true || openingFile;
+    internal string ToolHint => IsSelecting
+        ? "Клик по окну или выделение области"
+        : mode == Tool.Clone && cloneSample == null
+            ? "Щёлкните по точке, откуда нужно взять фрагмент"
+            : Description(mode).Hint;
     internal event Action? ToolChanged;
     internal event Action? CancelRequested;
 
-    internal AnnotationEditor(BitmapSource image)
+    private Size ImageSize => new(source.PixelWidth, source.PixelHeight);
+    private Rect ImageFrame => new(ImageSize);
+    private Mark? Selected => selected >= 0 && selected < marks.Count ? marks[selected] : null;
+    private MarkStyle ActiveStyle => StyleFor(mode);
+
+    internal AnnotationEditor(BitmapSource image, bool captureMode = true)
     {
         source = image;
+        this.captureMode = captureMode;
         Width = image.PixelWidth;
         Height = image.PixelHeight;
         ClipToBounds = true;
+        HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        VerticalContentAlignment = VerticalAlignment.Stretch;
 
-        drawing = new Grid { Width = image.PixelWidth, Height = image.PixelHeight, ClipToBounds = true, Background = Brushes.Transparent, Focusable = true };
-        drawing.Children.Add(new Image { Source = image, Stretch = Stretch.Fill, IsHitTestVisible = false });
-        drawing.Children.Add(shapes);
+        drawing = new Grid { ClipToBounds = true, Background = Brushes.Transparent, Focusable = true };
+        artwork = new DrawingLayer(dc => RenderArtwork(dc, ImageFrame, marks.Count, preview: true)) { IsHitTestVisible = false };
+        interaction = new DrawingLayer(RenderInteraction) { IsHitTestVisible = false };
+        drawing.Children.Add(artwork);
         drawing.Children.Add(ink);
-        ink.Background = Brushes.Transparent;
-        ink.DefaultDrawingAttributes = new DrawingAttributes { Color = color, Width = thickness, Height = thickness, FitToCurve = true };
-        ink.StrokeCollected += (_, e) => Remember(() => ink.Strokes.Remove(e.Stroke));
-
-        Toolbar = BuildToolbar();
+        drawing.Children.Add(interaction);
+        drawing.Children.Add(textLayer);
         Content = drawing;
 
-        CommandBindings.Add(new CommandBinding(ApplicationCommands.Undo, (_, e) => { Undo(); e.Handled = true; }, (_, e) => { e.CanExecute = undo.Count > 0 || temporary != null; e.Handled = true; }));
-        InputBindings.Add(new KeyBinding(ApplicationCommands.Undo, new KeyGesture(Key.Z, ModifierKeys.Control)));
-        PreviewKeyDown += (_, e) =>
+        ink.StrokeCollected += (_, e) =>
         {
-            // Preview also reaches us when focus is inside InkCanvas or a toolbar control.
-            if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control)
-            {
-                Undo();
-                e.Handled = true;
-            }
-            else if (e.Key == Key.Escape && temporary != null)
-            {
-                CancelGesture();
-                e.Handled = true;
-            }
+            // The input canvas holds only the current stroke. The shared layer owns its place in the z-order.
+            ink.Strokes.Remove(e.Stroke);
+            if (!discardInk)
+                AddMark(new Mark(Tool.Pen, e.Stroke.GetBounds(), ActiveStyle) { Stroke = e.Stroke });
         };
+        Toolbar = BuildToolbar();
+        PreviewKeyDown += OnEditorKeyDown;
+        Toolbar.PreviewKeyDown += OnEditorKeyDown;
         drawing.PreviewMouseLeftButtonDown += Down;
         drawing.PreviewMouseMove += Move;
         drawing.PreviewMouseLeftButtonUp += Up;
-        drawing.LostMouseCapture += (_, _) => { if (temporary != null && !drawing.IsMouseCaptured) CancelGesture(); };
-        Unloaded += (_, _) => CancelGesture();
-        SetTool("select");
-    }
-
-    private UIElement BuildToolbar()
-    {
-        var row = Ui.Row();
-        row.Margin = new Thickness(0, 0, 0, 2);
-        var capture = Ui.Button("Снимок", () => SetTool("select"), tip: "Режим захвата: клик по окну или выделение области (Пробел)");
-        AutomationProperties.SetName(capture, "Режим: Снимок");
-        tools.Add("select", capture);
-        row.Children.Add(capture);
-        foreach (var (key, label) in new[] { ("pen", "Перо"), ("arrow", "Стрелка"), ("box", "Рамка"), ("text", "Текст"), ("blur", "Скрыть область") })
+        drawing.PreviewMouseRightButtonUp += (_, e) =>
         {
-            var button = Ui.Button(label, () => SetTool(key));
-            button.Padding = new Thickness(10, 8, 10, 8);
-            AutomationProperties.SetName(button, "Инструмент: " + label);
-            tools.Add(key, button);
-            row.Children.Add(button);
-        }
-        undoButton.Content = ActionLabel("undo", "Отменить");
-        undoButton.Click += (_, _) => Undo();
-        AutomationProperties.SetName(undoButton, "Отменить последнее действие (Ctrl+Z)");
-        row.Children.Add(undoButton);
-        row.Children.Add(Ui.Button("Отмена", () => CancelRequested?.Invoke(), tip: "Отменить снимок (Esc)"));
-
-        var options = Ui.Row();
-        options.Margin = new Thickness(0, 0, 0, 6);
-        var colorLabel = Ui.Text("Цвет", 12, "Muted");
-        colorLabel.VerticalAlignment = VerticalAlignment.Center;
-        colorLabel.Margin = new Thickness(0, 0, 8, 0);
-        options.Children.Add(colorLabel);
-        foreach (var (value, label) in new[] { (Colors.OrangeRed, "Оранжевый"), (Colors.Gold, "Жёлтый"), (Colors.DeepSkyBlue, "Голубой"), (Colors.White, "Белый"), (Colors.Black, "Чёрный") })
-        {
-            var swatch = Ui.Button("", () => { color = value; UpdateOptions(); }, tip: label);
-            swatch.Width = swatch.Height = 30;
-            swatch.Padding = new Thickness(6);
-            swatch.Margin = new Thickness(0, 0, 5, 0);
-            swatch.Content = new Ellipse { Width = 15, Height = 15, Fill = new SolidColorBrush(value), Stroke = Brushes.Gray, StrokeThickness = .7 };
-            AutomationProperties.SetName(swatch, "Цвет: " + label);
-            colors.Add(value, swatch);
-            palette.Children.Add(swatch);
-        }
-        palette.Margin = new Thickness(0, 0, 16, 0);
-        options.Children.Add(palette);
-        var widthLabel = Ui.Text("Толщина", 12, "Muted");
-        widthLabel.VerticalAlignment = VerticalAlignment.Center;
-        options.Children.Add(widthLabel);
-        foreach (var value in new[] { 2d, 4d, 8d }) widths.Items.Add(new ComboBoxItem { Content = $"{value:0} px", Tag = value });
-        widths.SelectedIndex = 1;
-        widths.SelectionChanged += (_, _) =>
-        {
-            if (widths.SelectedItem is ComboBoxItem { Tag: double value }) { thickness = value; UpdateOptions(); }
+            if (IsSelecting || captureMode || textInput?.IsMouseOver == true) return;
+            if (!CancelGesture())
+            {
+                if (mode == Tool.Move) SelectMark(Clamp(e.GetPosition(drawing)));
+                if (HasStyleOptions(mode)) OpenOptions(drawing);
+                else OpenEditingMenu(drawing);
+            }
+            e.Handled = true;
         };
-        AutomationProperties.SetName(widths, "Толщина линии");
-        options.Children.Add(widths);
-        hint.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
-        return Ui.Stack(row, options, hint);
-    }
-
-    private static UIElement ActionLabel(string icon, string text, string foreground = "Text")
-    {
-        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        row.Children.Add(Icons.Make(icon, 16, foreground));
-        var label = new TextBlock { Text = text, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-        row.Children.Add(label);
-        return row;
+        drawing.LostMouseCapture += (_, _) =>
+        {
+            if (!drawing.IsMouseCaptured && (start != null || moving)) CancelGesture();
+        };
+        drawing.AllowDrop = !captureMode;
+        drawing.DragOver += OnImageDragOver;
+        drawing.Drop += OnImageDrop;
+        Unloaded += (_, _) => CancelGesture();
+        SetMode(captureMode ? Tool.Capture : Tool.Move);
     }
 
     internal void SetTool(string tool)
     {
+        // The earlier editor used "blur" for its only privacy tool.
+        var id = tool switch { "rectangle" => "box", "redact" => "blur", _ => tool };
+        var match = ToolDescriptions.FirstOrDefault(entry => entry.Id == id);
+        if (match != null) SetMode(match.Tool);
+    }
+
+    internal void ToggleCaptureTool()
+    {
+        if (captureMode) SetMode(IsSelecting ? lastAnnotationTool : Tool.Capture);
+    }
+
+    private void SetMode(Tool tool)
+    {
+        CommitText();
         CancelGesture();
-        mode = tool;
-        IsHitTestVisible = tool != "select";
-        ink.EditingMode = tool == "pen" ? InkCanvasEditingMode.Ink : InkCanvasEditingMode.None;
-        ink.IsHitTestVisible = tool == "pen";
-        drawing.Cursor = tool == "text" ? Cursors.IBeam : Cursors.Cross;
-        foreach (var (key, button) in tools)
-        {
-            var selected = key == tool;
-            button.Background = selected ? key == "select" ? Ui.Brush("Accent") : Icons.Soft("shot") : Ui.Brush("Card");
-            button.Foreground = selected && key == "select" ? Ui.Brush("AccentText") : Ui.Brush("Text");
-            button.BorderBrush = selected ? Ui.Brush("Accent") : Brushes.Transparent;
-            button.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
-            AutomationProperties.SetItemStatus(button, selected ? "Выбрано" : "");
-            if (key == "select") button.Content = ActionLabel("shot", "Снимок", selected ? "AccentText" : "Text");
-        }
-        hint.Text = tool switch
-        {
-            "select" => "Клик по окну — снимок окна. Выделите область и отпустите кнопку — снимок области. Для дорисовок сначала выберите инструмент.",
-            "arrow" => "Стрелка: зажмите кнопку мыши и ведите от начала к острию.",
-            "box" => "Рамка: зажмите кнопку мыши и выделите нужную область.",
-            "text" => "Текст: щёлкните по снимку, затем введите подпись.",
-            "blur" => "Скрыть область: протяните рамку. Область будет непрозрачно закрашена чёрным.",
-            _ => "Перо: рисуйте по снимку с зажатой кнопкой мыши. Цвет и толщину можно выбрать в панели инструментов."
-        };
-        UpdateOptions();
+        mode = tool == Tool.Capture && !captureMode ? Tool.Move : tool;
+        if (mode != Tool.Capture) lastAnnotationTool = mode;
+        if (mode != Tool.Clone) cloneSample = null;
+        if (mode != Tool.Move) selected = -1;
+        IsHitTestVisible = !IsSelecting;
+        ink.EditingMode = mode == Tool.Pen ? InkCanvasEditingMode.Ink : InkCanvasEditingMode.None;
+        ink.IsHitTestVisible = mode == Tool.Pen;
+        drawing.Cursor = mode is Tool.Text or Tool.Speech ? Cursors.IBeam : Cursors.Arrow;
+        Refresh();
         ToolChanged?.Invoke();
     }
 
-    private void UpdateOptions()
+    private void OnEditorKeyDown(object sender, KeyEventArgs e)
     {
-        ink.DefaultDrawingAttributes.Color = color;
-        ink.DefaultDrawingAttributes.Width = ink.DefaultDrawingAttributes.Height = thickness;
-        palette.IsEnabled = mode != "blur";
-        palette.Opacity = palette.IsEnabled ? 1 : .4;
-        widths.IsEnabled = mode is "pen" or "arrow" or "box";
-        foreach (var (value, button) in colors)
+        if (e.Key == Key.Space && e.OriginalSource is ButtonBase) return;
+        if (HandleShortcut(e.Key, Keyboard.Modifiers)) e.Handled = true;
+    }
+
+    internal bool HandleShortcut(Key key, ModifierKeys modifiers)
+    {
+        if (textInput != null)
         {
-            var selected = value == color;
-            button.BorderBrush = selected ? Ui.Brush("Accent") : Ui.Brush("Line");
-            button.Background = selected ? Ui.Brush("Hover") : Brushes.Transparent;
-            AutomationProperties.SetItemStatus(button, selected ? "Выбрано" : "");
+            if (key == Key.Escape) return CancelGesture();
+            if (key == Key.Enter && modifiers == ModifierKeys.None)
+            {
+                FinishText(true);
+                drawing.Focus();
+                return true;
+            }
+            return false;
         }
+        if (IsOptionsOpen || Keyboard.FocusedElement is TextBoxBase) return false;
+        if (key == Key.Escape)
+        {
+            if (CancelGesture()) return true;
+            if (selected < 0 && cloneSample == null) return false;
+            selected = -1;
+            cloneSample = null;
+            Refresh();
+            ToolChanged?.Invoke();
+            return true;
+        }
+
+        if (modifiers == ModifierKeys.Control)
+        {
+            switch (key)
+            {
+                case Key.Z: Undo(); return true;
+                case Key.Y: Redo(); return true;
+                case Key.V: return Paste();
+                case Key.D: return DuplicateSelection();
+                case Key.C: return CopySelection();
+                case Key.X:
+                    if (!CopySelection()) return false;
+                    DeleteSelection(false);
+                    return true;
+            }
+        }
+        if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            if (key == Key.Z) { Redo(); return true; }
+            if (key == Key.F && !captureMode) { Flatten(); return true; }
+        }
+
+        if (modifiers is ModifierKeys.None or ModifierKeys.Shift)
+        {
+            if (key == Key.Delete) return DeleteSelection(modifiers == ModifierKeys.Shift);
+            if (Selected != null)
+            {
+                var delta = key switch
+                {
+                    Key.Left => new Vector(-1, 0), Key.Right => new Vector(1, 0),
+                    Key.Up => new Vector(0, -1), Key.Down => new Vector(0, 1),
+                    _ => default
+                };
+                if (delta.LengthSquared > 0)
+                {
+                    MoveSelection(delta * (modifiers == ModifierKeys.Shift ? 10 : 1));
+                    return true;
+                }
+                if (modifiers == ModifierKeys.None)
+                {
+                    switch (key)
+                    {
+                        case Key.Home: Reorder(marks.Count - 1); return true;
+                        case Key.PageUp: Reorder(selected + 1); return true;
+                        case Key.PageDown: Reorder(selected - 1); return true;
+                        case Key.End: Reorder(0); return true;
+                    }
+                }
+            }
+        }
+        if (modifiers != ModifierKeys.None) return false;
+        if (key == Key.Space && captureMode) { SetMode(Tool.Capture); return true; }
+        var tool = ToolDescriptions.FirstOrDefault(entry => entry.Shortcut == key && key != Key.None);
+        if (tool == null) return false;
+        SetMode(tool.Tool);
+        return true;
     }
 
     private void Down(object sender, MouseButtonEventArgs e)
     {
-        if (mode is "pen" or "select") return;
+        if (mode is Tool.Capture or Tool.Pen || textInput?.IsMouseOver == true) return;
         e.Handled = true;
+        CommitText();
         drawing.Focus();
-        var point = AnnotationGeometry.Clamp(e.GetPosition(drawing), drawing.RenderSize);
-        if (mode == "text") { AddText(point); return; }
-        BeginShape(point);
-        if (!drawing.CaptureMouse()) CancelGesture();
+        var point = Clamp(e.GetPosition(drawing));
+        switch (mode)
+        {
+            case Tool.Move:
+                SelectOrMove(point, e.ClickCount);
+                break;
+            case Tool.Text:
+            case Tool.Speech:
+                StartText(point);
+                break;
+            case Tool.Image:
+                ChooseImage(point);
+                break;
+            case Tool.Step:
+                AddStamp(Tool.Step, point);
+                break;
+            case Tool.Emoji:
+                AddStamp(Tool.Emoji, point);
+                break;
+            case Tool.Cursor:
+                AddStamp(Tool.Cursor, point);
+                break;
+            case Tool.Clone when cloneSample == null || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt):
+                cloneSample = point;
+                Refresh();
+                ToolChanged?.Invoke();
+                break;
+            default:
+                BeginShape(point);
+                if (!drawing.CaptureMouse()) CancelGesture();
+                break;
+        }
     }
 
     private void BeginShape(Point point)
     {
         CancelGesture();
-        start = AnnotationGeometry.Clamp(point, new Size(source.PixelWidth, source.PixelHeight));
-        temporary = mode == "arrow"
-            ? new VectorPath { Fill = new SolidColorBrush(color), Stretch = Stretch.None }
-            : new Rectangle
-            {
-                Stroke = mode == "blur" ? Brushes.White : new SolidColorBrush(color),
-                StrokeThickness = mode == "blur" ? 1.5 : thickness,
-                Fill = mode == "blur" ? new SolidColorBrush(Color.FromArgb(170, 0, 0, 0)) : Brushes.Transparent,
-                StrokeDashArray = mode == "blur" ? new DoubleCollection { 4, 3 } : null
-            };
-        shapes.Children.Add(temporary);
-        UpdateShape(start.Value);
-        UpdateUndo();
+        start = end = Clamp(point);
+        Refresh();
     }
 
     private void Move(object sender, MouseEventArgs e)
     {
-        if (temporary == null) return;
-        if (e.LeftButton != MouseButtonState.Pressed) { CancelGesture(); return; }
-        UpdateShape(e.GetPosition(drawing));
-        e.Handled = true;
-    }
-
-    private void UpdateShape(Point point)
-    {
-        if (start is not { } a || temporary == null) return;
-        var b = AnnotationGeometry.Clamp(point, new Size(source.PixelWidth, source.PixelHeight));
-        if (temporary is VectorPath arrow) arrow.Data = AnnotationGeometry.Arrow(a, b, thickness);
-        else
+        if (start == null && !moving) return;
+        if (e.LeftButton != MouseButtonState.Pressed)
         {
-            var bounds = new Rect(a, b);
-            Canvas.SetLeft(temporary, bounds.Left);
-            Canvas.SetTop(temporary, bounds.Top);
-            temporary.Width = bounds.Width;
-            temporary.Height = bounds.Height;
+            CancelGesture();
+            return;
         }
+        e.Handled = true;
+        if (moving)
+        {
+            UpdateMove(Clamp(e.GetPosition(drawing)));
+            artwork.InvalidateVisual();
+        }
+        else end = ShapeEnd(start!.Value, e.GetPosition(drawing));
+        interaction.InvalidateVisual();
     }
 
     private void Up(object sender, MouseButtonEventArgs e)
     {
-        if (temporary == null) return;
+        if (start == null && !moving) return;
         e.Handled = true;
-        FinishShape(e.GetPosition(drawing));
+        var point = e.GetPosition(drawing);
+        if (moving) FinishMove(Clamp(point));
+        else FinishShape(point);
     }
 
     private void FinishShape(Point point)
     {
-        if (start is not { } a || temporary == null) return;
-        var b = AnnotationGeometry.Clamp(point, new Size(source.PixelWidth, source.PixelHeight));
-        // Mouse-up can carry a newer position than the last move, including a very quick drag.
-        UpdateShape(b);
-        var element = temporary;
-        temporary = null;
-        start = null;
+        if (start is not { } a || moving) return;
+        var b = ShapeEnd(a, point);
+        start = end = null;
         if (drawing.IsMouseCaptured) drawing.ReleaseMouseCapture();
         var bounds = new Rect(a, b);
-        if (mode == "arrow" ? (b - a).Length < 3 : bounds.Width < 2 || bounds.Height < 2)
+        if (mode is Tool.Arrow or Tool.Line ? (b - a).Length >= 3 : bounds.Width >= 2 && bounds.Height >= 2)
         {
-            shapes.Children.Remove(element);
-            UpdateUndo();
-            return;
+            var mark = new Mark(mode, bounds, ActiveStyle) { ReverseX = a.X > b.X, ReverseY = a.Y > b.Y, Sample = cloneSample };
+            AddMark(ApplyEffect(mark, marks.Count));
         }
-        if (mode == "blur")
-        {
-            // Cover every intersected pixel; the exported rectangle is fully opaque.
-            var pixels = AnnotationGeometry.RedactionBounds(a, b, source.PixelWidth, source.PixelHeight);
-            shapes.Children.Remove(element);
-            element = new Rectangle { Width = pixels.Width, Height = pixels.Height, Fill = Brushes.Black };
-            Canvas.SetLeft(element, pixels.X);
-            Canvas.SetTop(element, pixels.Y);
-            shapes.Children.Add(element);
-        }
-        var committed = element;
-        Remember(() => shapes.Children.Remove(committed));
+        else Refresh();
     }
 
-    private void AddText(Point point)
+    private Point ShapeEnd(Point a, Point b)
     {
-        var text = Dialogs.Ask("Подпись на снимке", "Введите текст", owner: Window.GetWindow(this));
-        if (string.IsNullOrWhiteSpace(text)) return;
-        var label = new TextBlock
+        if (!Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)) return Clamp(b);
+        return mode switch
         {
-            Text = text, FontSize = 28, FontWeight = FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(color), Background = new SolidColorBrush(Color.FromArgb(150, 0, 0, 0)),
-            Padding = new Thickness(4), MaxWidth = source.PixelWidth, TextWrapping = TextWrapping.Wrap
+            Tool.Line or Tool.Arrow => AnnotationGeometry.SnapAngle(a, Clamp(b), ImageSize),
+            Tool.Rectangle or Tool.Ellipse => AnnotationGeometry.ConstrainSquare(a, Clamp(b), ImageSize),
+            _ => Clamp(b)
         };
-        label.Measure(new Size(source.PixelWidth, double.PositiveInfinity));
-        Canvas.SetLeft(label, Math.Clamp(point.X, 0, Math.Max(0, source.PixelWidth - label.DesiredSize.Width)));
-        Canvas.SetTop(label, Math.Clamp(point.Y, 0, Math.Max(0, source.PixelHeight - label.DesiredSize.Height)));
-        shapes.Children.Add(label);
-        Remember(() => shapes.Children.Remove(label));
     }
 
-    private void Remember(Action action) { undo.Push(action); UpdateUndo(); }
+    private Point Clamp(Point point) => AnnotationGeometry.Clamp(point, ImageSize);
+
+    private bool AddMark(Mark mark)
+    {
+        Remember();
+        marks.Add(mark);
+        Refresh();
+        return true;
+    }
+
+    private void Remember()
+    {
+        undo.Add(new State(source, [.. marks]));
+        redo.Clear();
+        TrimUndo();
+    }
+
+    private void TrimUndo()
+    {
+        // Count each bitmap once when a source or annotation is shared between snapshots.
+        var bitmaps = new HashSet<BitmapSource> { source };
+        foreach (var mark in marks)
+            if (mark.Texture != null) bitmaps.Add(mark.Texture);
+
+        long bytes = 0;
+        var remove = Math.Max(0, undo.Count - HistoryLimit);
+        for (var index = undo.Count - 1; index >= remove; index--)
+        {
+            void Count(BitmapSource? image)
+            {
+                if (image != null && bitmaps.Add(image)) bytes += (long)image.PixelWidth * image.PixelHeight * 4;
+            }
+
+            Count(undo[index].Source);
+            foreach (var mark in undo[index].Marks) Count(mark.Texture);
+            if (bytes <= HistoryBitmapLimit) continue;
+            remove = index + 1;
+            break;
+        }
+        if (remove > 0) undo.RemoveRange(0, remove);
+    }
 
     internal void Undo()
     {
-        if (temporary != null) CancelGesture();
-        else if (undo.TryPop(out var action)) { action(); UpdateUndo(); }
+        if (CancelGesture()) return;
+        Restore(undo, redo);
+    }
+
+    internal void Redo()
+    {
+        if (CancelGesture()) return;
+        Restore(redo, undo);
+    }
+
+    private void Restore(List<State> from, List<State> to)
+    {
+        if (from.Count == 0) return;
+        var previous = from[^1];
+        from.RemoveAt(from.Count - 1);
+        to.Add(new State(source, [.. marks]));
+        source = previous.Source;
+        marks.Clear();
+        marks.AddRange(previous.Marks);
+        selected = -1;
+        Refresh();
     }
 
     internal bool CancelGesture()
     {
-        var element = temporary;
-        temporary = null;
-        start = null;
-        if (element != null) shapes.Children.Remove(element);
+        var hadGesture = HasActiveGesture;
+        start = end = null;
+        moving = false;
+        movingMark = null;
+        resizeCorner = -1;
         if (drawing.IsMouseCaptured) drawing.ReleaseMouseCapture();
-        UpdateUndo();
-        return element != null;
-    }
-
-    private void UpdateUndo()
-    {
-        undoButton.IsEnabled = undo.Count > 0 || temporary != null;
-        CommandManager.InvalidateRequerySuggested();
-    }
-
-    internal BitmapSource Export() => ExportRegion(new Int32Rect(0, 0, source.PixelWidth, source.PixelHeight));
-
-    internal BitmapSource ExportRegion(Int32Rect region)
-    {
-        drawing.Measure(new Size(source.PixelWidth, source.PixelHeight));
-        drawing.Arrange(new Rect(0, 0, source.PixelWidth, source.PixelHeight));
-        drawing.UpdateLayout();
-        var visual = new DrawingVisual();
-        var output = new Rect(0, 0, region.Width, region.Height);
-        var brush = new VisualBrush(drawing)
+        if (textInput != null) FinishText(false);
+        if (ink.IsMouseCaptureWithin || ink.IsStylusCaptureWithin)
         {
-            Stretch = Stretch.Fill, ViewboxUnits = BrushMappingMode.Absolute,
-            Viewbox = new Rect(region.X, region.Y, region.Width, region.Height)
-        };
-        using (var dc = visual.RenderOpen())
-            dc.DrawRectangle(brush, null, output);
-        var bitmap = new RenderTargetBitmap(region.Width, region.Height, 96, 96, PixelFormats.Pbgra32);
-        bitmap.Render(visual);
-        bitmap.Freeze();
-        return bitmap;
+            discardInk = true;
+            ink.EditingMode = InkCanvasEditingMode.None;
+            ink.ReleaseMouseCapture();
+            ink.ReleaseStylusCapture();
+            ink.EditingMode = mode == Tool.Pen ? InkCanvasEditingMode.Ink : InkCanvasEditingMode.None;
+            discardInk = false;
+        }
+
+        if (hadGesture) Refresh();
+        return hadGesture;
+    }
+
+    private void Refresh()
+    {
+        artwork.InvalidateVisual();
+        interaction.InvalidateVisual();
+        RefreshToolbar();
+    }
+
+    private bool CopySelection()
+    {
+        if (Selected is not { } mark) return false;
+        try
+        {
+            var tag = Guid.NewGuid().ToString();
+            var data = new DataObject("QuietIsland.Annotation", tag);
+            data.SetImage(RenderClipboardMark(mark));
+            Clipboard.SetDataObject(data, true);
+            clipboardTag = tag;
+            copiedMark = mark;
+            return true;
+        }
+        catch (ExternalException error) { Services.Log.Write("Screenshot annotation clipboard", error); }
+        return false;
+    }
+
+    private bool Paste()
+    {
+        try
+        {
+            if (copiedMark is { } mark && Clipboard.GetData("QuietIsland.Annotation") as string == clipboardTag)
+                return AddMovedCopy(mark);
+            if (Clipboard.GetImage() is { } bitmap)
+                return InsertImage(bitmap, null);
+            if (Clipboard.ContainsFileDropList())
+                return Clipboard.GetFileDropList().Cast<string>().Any(path => InsertFile(path, null));
+        }
+        catch (ExternalException error) { Services.Log.Write("Screenshot annotation clipboard", error); }
+        return false;
+    }
+
+    private void Flatten()
+    {
+        CommitText();
+        if (marks.Count == 0) return;
+        var flattened = Export();
+        Remember();
+        source = flattened;
+        marks.Clear();
+        selected = -1;
+        Refresh();
     }
 }

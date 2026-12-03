@@ -1,5 +1,5 @@
 #define AppName "Quiet Island"
-#define AppVersion "1.5.1"
+#define AppVersion "1.5.2"
 #define AppExeName "QuietIsland.exe"
 
 [Setup]
@@ -83,6 +83,7 @@ Source: "dependencies\Everything-Setup-x64.exe"; DestDir: "{tmp}"; Flags: delete
 ; Remove only obsolete files distributed by previous versions, never user data.
 Type: filesandordirs; Name: "{app}\packaging\dependencies"
 Type: files; Name: "{app}\tools\ffmpeg\ffprobe.exe"
+Type: filesandordirs; Name: "{app}\tools\sharex"; Check: ContainsLegacyScreenshotBundle
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
@@ -100,6 +101,17 @@ Filename: "{app}\QuietIsland.exe"; Description: "Запустить Quiet Island
 [Code]
 #include "InstallerMotion.iss"
 #include "InstallerAppearance.iss"
+
+function ContainsLegacyScreenshotBundle: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\tools\sharex\source\QuietIslandCaptureHost.cs'));
+end;
+
+procedure RegisterExtraCloseApplicationsResources;
+begin
+  if ContainsLegacyScreenshotBundle then
+    RegisterExtraCloseApplicationsResource(ExpandConstant('{app}\tools\sharex\ShareX.exe'));
+end;
 
 var
   TasksInitialized: Boolean;

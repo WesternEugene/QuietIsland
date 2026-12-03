@@ -49,8 +49,17 @@ public static class GlobalShortcuts
         new(8, "region", "Выбор области (дополнительно)", "Ctrl+PrintScreen"),
         new(9, "color", "Пипетка", "Ctrl+Alt+C"),
         new(10, "ocr", "Текст с экрана · OCR", "Ctrl+Alt+T"),
-        new(11, "recording-fullscreen", "Запись всего экрана / стоп", "Ctrl+Alt+Shift+R")
+        new(11, "recording-fullscreen", "Запись всего экрана / стоп", "Ctrl+Alt+Shift+R"),
+        new(12, "screenshot-window", "Снимок активного окна", ""),
+        new(13, "screenshot-monitor", "Снимок активного монитора", ""),
+        new(14, "screenshot-last", "Снимок последней области", ""),
+        new(15, "screenshot-custom", "Снимок фиксированной области", ""),
+        new(16, "screenshot-transparent", "Снимок прозрачной области", ""),
+        new(17, "screenshot-scroll", "Снимок с прокруткой", ""),
+        new(18, "screenshot-auto", "Автосъёмка / стоп", ""),
+        new(19, "screenshot-editor", "Редактор снимков", "")
     ];
+
     public static Dictionary<string, string> Bindings(AppSettings settings, IEnumerable<LaunchItem>? launchers = null)
     {
         if (settings.GlobalHotkeys == null)

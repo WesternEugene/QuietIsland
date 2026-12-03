@@ -12,13 +12,20 @@ public partial class App : System.Windows.Application
 
     public App()
     {
-        // Apply this before any HWND is created so the always-on overlay avoids the hardware render path.
-        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+        // The short-lived capture process is the only one that needs hardware rendering.
+        if (Environment.GetCommandLineArgs() is not [_, RegionCaptureProcess.Argument])
+            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
     }
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        if (e.Args is [RegionCaptureProcess.Argument])
+        {
+            try { await RegionCaptureProcess.RunAsync(); Shutdown(0); }
+            catch (Exception error) { Log.Write("Region capture", error); Shutdown(1); }
+            return;
+        }
         if (e.Args is ["--render-installer-preview", var artwork])
         {
             try { InstallerPreview.Write(artwork); Shutdown(0); }

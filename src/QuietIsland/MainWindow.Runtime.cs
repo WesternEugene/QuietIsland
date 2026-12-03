@@ -63,12 +63,4 @@ public partial class MainWindow
         economyMode = c.Settings.AutoReduceResources && pressure.Sample(fullscreen, c.Settings.ResourceHeavyApps);
         ResizeAndPosition(hidden); RefreshRuntime(hidden);
     }
-    private async Task ScreenshotDesktopAsync()
-    {
-        if (selectionBusy) { c.Notify("Сначала завершите выбор области. Esc отменяет выделение."); return; }
-        selectionBusy = true;
-        try { using var capture = SuppressForCapture(); Collapse(); await Task.Delay(300); await SaveScreenshotAsync(CaptureService.Screen(System.Windows.Forms.SystemInformation.VirtualScreen)); }
-        catch (Exception e) { c.Error(e); }
-        finally { selectionBusy = false; }
-    }
 }

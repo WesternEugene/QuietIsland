@@ -127,7 +127,7 @@ public partial class MainWindow : Window
         Closing += (_, e) =>
         {
             if (mirrorOwner == null && (c.Recording.IsStarting || c.Recording.IsRecording || c.Recording.IsFinalizing)) { e.Cancel = true; c.Notify("Сначала остановите запись: " + GlobalShortcuts.Label(c.Settings, "recording")); return; }
-            IsClosing = true; printScreen?.Dispose(); tutorialWindow?.Close();
+            IsClosing = true; screenshotSession?.Cancel(); printScreen?.Dispose(); tutorialWindow?.Close();
             UnsubscribeContext(); CloseMirrors();
             c.Updates.Changed -= UpdatesChanged;
             c.State.Changed -= AppStateChanged;
@@ -214,6 +214,14 @@ public partial class MainWindow : Window
             case 9: _ = ScreenshotAsync("color"); break;
             case 10: _ = ScreenshotAsync("ocr"); break;
             case 11: _ = ToggleRecordingAsync(fullScreen: true); break;
+            case 12: _ = TakeScreenshotAsync(ScreenshotMode.ActiveWindow); break;
+            case 13: _ = TakeScreenshotAsync(ScreenshotMode.ActiveMonitor); break;
+            case 14: _ = TakeScreenshotAsync(ScreenshotMode.LastRegion); break;
+            case 15: _ = TakeScreenshotAsync(ScreenshotMode.CustomRegion); break;
+            case 16: _ = TakeScreenshotAsync(ScreenshotMode.TransparentRegion); break;
+            case 17: _ = TakeScreenshotAsync(ScreenshotMode.Scrolling); break;
+            case 18: _ = TakeScreenshotAsync(ScreenshotMode.Automatic); break;
+            case 19: _ = TakeScreenshotAsync(ScreenshotMode.ImageEditor); break;
             default:
                 var index = id - 100;
                 if (index >= 0 && index < c.State.Data.Launcher.Count) { try { SystemService.Open(c.State.Data.Launcher[index].Target); } catch (Exception e) { c.Error(e); } }
@@ -227,7 +235,8 @@ public partial class MainWindow : Window
     {
         if (hwnd == null || mirrorOwner != null) return;
         var bindings = GlobalShortcuts.Bindings(c.Settings, c.State.Data.Launcher);
-        var signature = string.Join(";", GlobalShortcuts.Definitions.Select(x => x.Key + "=" + bindings.GetValueOrDefault(x.Key, ""))) + "|" + string.Join(";", c.State.Data.Launcher.Select(x => x.Target + ":" + x.Hotkey));
+        var definitions = GlobalShortcuts.Definitions;
+        var signature = string.Join(";", definitions.Select(x => x.Key + "=" + bindings.GetValueOrDefault(x.Key, ""))) + "|" + string.Join(";", c.State.Data.Launcher.Select(x => x.Target + ":" + x.Hotkey));
         if (signature == hotkeyKey) return; hotkeyKey = signature;
         foreach (var id in registered) Native.UnregisterHotKey(hwnd.Handle, id); registered.Clear();
         shortcutErrors.Clear(); var seen = new HashSet<ShortcutChord>(); var printBindings = new Dictionary<uint, int>();
@@ -240,7 +249,7 @@ public partial class MainWindow : Window
             else if (Native.RegisterHotKey(hwnd.Handle, id, chord.Modifiers | 0x4000, chord.VirtualKey)) registered.Add(id);
             else shortcutErrors[key] = label + ": " + shortcut + " занято или недоступно. Выберите другое сочетание в настройках.";
         }
-        foreach (var definition in GlobalShortcuts.Definitions)
+        foreach (var definition in definitions)
             Register(definition.Id, definition.Key, definition.Title, bindings.GetValueOrDefault(definition.Key, ""));
         for (var i = 0; i < c.State.Data.Launcher.Count; i++)
         {
@@ -588,9 +597,15 @@ public partial class MainWindow : Window
     }
     public async Task ScreenshotAsync(string mode)
     {
+        if (mode == "shot")
+        {
+            await TakeScreenshotAsync(ScreenshotMode.Region);
+            return;
+        }
+
         try
         {
-            var result = await SelectRegionAsync(mode == "color", mode == "shot"); if (result == null) return;
+            var result = await SelectRegionAsync(mode == "color"); if (result == null) return;
             if (mode == "ocr") { var text = await c.Capture.OcrAsync(result.Image); if (text.Length == 0) c.Notify("Текст не найден"); else { System.Windows.Clipboard.SetText(text); c.Notify("Распознанный текст скопирован"); } }
             else if (mode == "qr") { var text = CaptureService.DecodeQr(result.Image); if (text == null) c.Notify("QR-код не найден"); else { System.Windows.Clipboard.SetText(text); c.Notify("QR-код скопирован: " + text); } }
             else if (mode == "color")
@@ -598,14 +613,14 @@ public partial class MainWindow : Window
                 var pixel = new byte[4]; new System.Windows.Media.Imaging.FormatConvertedBitmap(result.Image, PixelFormats.Bgra32, null, 0).CopyPixels(new Int32Rect(0, 0, 1, 1), pixel, 4, 0);
                 var hex = $"#{pixel[2]:X2}{pixel[1]:X2}{pixel[0]:X2}"; System.Windows.Clipboard.SetText(hex); c.State.Data.Colors.Remove(hex); c.State.Data.Colors.Insert(0, hex); if (c.State.Data.Colors.Count > 20) c.State.Data.Colors.RemoveAt(20); c.State.Touch(); c.Notify(hex + " скопирован");
             }
-            else await SaveScreenshotAsync(result.Image);
         }
         catch (Exception e) { c.Error(e); }
     }
-    private async Task<CaptureResult?> SelectRegionAsync(bool color = false, bool annotate = false)
+    private async Task<CaptureResult?> SelectRegionAsync(bool color = false, bool annotate = false, Windows.CaptureSelectionOptions? options = null, int delay = 270)
     {
-        if (selectionBusy) throw new InvalidOperationException("Сначала завершите выбор области. Esc отменяет выделение.");
-        selectionBusy = true;
+        var owner = mirrorOwner ?? this;
+        if (owner.selectionBusy) throw new InvalidOperationException("Сначала завершите выбор области. Esc отменяет выделение.");
+        owner.selectionBusy = true;
         try
         {
             using var capture = SuppressForCapture();
@@ -613,23 +628,10 @@ public partial class MainWindow : Window
             if (snapshot && SelectionForChecks != null) return await SelectionForChecks(color);
             using var cancellation = new CancellationTokenSource();
             using var escape = new CaptureEscape(() => cancellation.Cancel());
-            try { await Task.Delay(270, cancellation.Token); return await c.Capture.SelectAsync(color, annotate, cancellation.Token); }
+            try { await Task.Delay(delay, cancellation.Token); return await c.Capture.SelectAsync(color, annotate, cancellation.Token, options); }
             catch (OperationCanceledException) { return null; }
         }
-        finally { selectionBusy = false; }
-    }
-    public async Task ScreenshotFullAsync()
-    {
-        if (selectionBusy) { c.Notify("Сначала завершите выбор области. Esc отменяет выделение."); return; }
-        selectionBusy = true;
-        try { using var capture = SuppressForCapture(); Collapse(); await Task.Delay(300); await SaveScreenshotAsync(CaptureService.Screen(Screen.Bounds)); }
-        catch (Exception e) { c.Error(e); }
-        finally { selectionBusy = false; }
-    }
-    private async Task SaveScreenshotAsync(System.Windows.Media.Imaging.BitmapSource image)
-    {
-        var path = await c.Capture.SaveAndCopyAsync(image);
-        c.Notify("Снимок сохранён и скопирован: " + Path.GetFileName(path));
+        finally { owner.selectionBusy = false; }
     }
     public async Task ToggleRecordingAsync(bool gif = false, bool fullScreen = false, bool allScreens = false)
     {
