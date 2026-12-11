@@ -24,6 +24,8 @@ public sealed class MediaApplicationPolicyTests
     [InlineData("Discord.exe|Chrome")]
     [InlineData("Game.exe|Spotify")]
     [InlineData("obs-browser-page")]
+    [InlineData(@"C:\Program Files\obs-studio\bin\64bit\obs64.exe")]
+    [InlineData("obs64|com.obsproject.Studio")]
     [InlineData("Minecraft.Windows_8wekyb3d8bbwe!App")]
     [InlineData("SpotifyGame.exe")]
     [InlineData("ChromeGame")]
@@ -40,4 +42,13 @@ public sealed class MediaApplicationPolicyTests
         Assert.True(MediaApplicationPolicy.IsTelegram(app));
         Assert.False(MediaApplicationPolicy.AllowsNativeAudio(app));
     }
+
+    // Transport sessions and process audio must resolve to the same source.
+    [Theory]
+    [InlineData("MSEdge", "msedge")]
+    [InlineData("308046B0AF4A39CB", "firefox")]
+    [InlineData("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic", "music.ui")]
+    [InlineData("Music.UI.exe", "music.ui")]
+    public void TransportIdentityAndExecutableShareOneCanonicalId(string app, string expected) =>
+        Assert.Equal(expected, MediaApplicationPolicy.CanonicalId(app));
 }

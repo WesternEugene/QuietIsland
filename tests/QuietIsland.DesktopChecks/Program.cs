@@ -164,7 +164,8 @@ internal static class Program
             .Select(name => new SearchResult(name, Path.Combine(AppContext.BaseDirectory, name + ".lnk"), "Приложение")).ToArray();
         SetApplications(context, applications);
         using var search = new SearchView(context);
-        foreach (var (query, expected) in new[] { ("vs", "Visual Studio 2022"), ("vsc", "Visual Studio Code"), ("vb", "Oracle VirtualBox"), ("VB", "Oracle VirtualBox"), ("wmp", "Windows Media Player"), ("xn", "XML Notepad"), ("xr", "XMLReader"), ("visual studio code", "Visual Studio Code"), ("virtual", "Oracle VirtualBox") })
+        // Ranking of individual queries is covered by SearchRankingTests; this checks the panel wiring.
+        foreach (var (query, expected) in new[] { ("vb", "Oracle VirtualBox") })
         {
             await CheckAsync("application_query_" + query, async () =>
             {

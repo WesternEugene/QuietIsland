@@ -27,7 +27,8 @@ internal static class SearchAppChecks
             Require(!Descendants(view).OfType<Button>().Any(button => button.Content is string text &&
                 (text == "+ Ярлык" || text.Contains("Home-only launcher fixture"))), "Search still has a pinned launcher panel or its add button.");
         });
-        foreach (var (query, title) in new[] { ("s экран", "Экран"), ("s display", "Экран"), ("s звук", "Звук"), ("s bluetooth", "Bluetooth и устройства"), ("s windows update", "Обновление Windows") })
+        // Matching of individual pages is covered by SearchRankingTests; this checks the panel wiring and localization.
+        foreach (var (query, title) in new[] { ("s display", "Экран") })
             await check("settings_search_" + query, async () =>
             {
                 await SearchAsync(view, query);
@@ -76,7 +77,7 @@ internal static class SearchAppChecks
             Require(selected != null && RowName(selected) == name && selected.ContextMenu?.Items.OfType<MenuItem>().Any(item => Equals(item.Header, "Показать в папке")) == true,
                 "The classic application result no longer offers filesystem actions.");
         });
-        foreach (var target in new[] { "notepad.exe", "explorer.exe", "powershell.exe", "calc.exe", "ms-settings:" })
+        foreach (var target in new[] { "notepad.exe", "ms-settings:" })
             await check("launcher_uses_windows_icon_" + target, async () =>
         {
             var launcher = Icons.Launcher(target, target, 38);

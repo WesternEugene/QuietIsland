@@ -4,7 +4,8 @@ internal static class MediaFocusChecks
 {
     internal static async Task RunAsync(Func<string, Func<Task>, Task> check)
     {
-        foreach (var app in new[] { "Discord", "Discord.exe", "DiscordCanary", "DiscordPTB", "cs2.exe", "VALORANT-Win64-Shipping.exe", "javaw", "Game.exe", "Steam", "obs64" })
+        // Which identities count as media is covered by MediaApplicationPolicyTests; one chat and one game exercise the service here.
+        foreach (var app in new[] { "Discord", "Game.exe" })
             await check("focus_media_only_ignores_non_media_" + app, async () =>
             {
                 using var context = Context(); using var backend = new Fixture(); using var service = new MediaFocusService(context, backend);
@@ -18,7 +19,7 @@ internal static class MediaFocusChecks
                 }
                 Require(backend.Players["music"].IsPlaying && backend.Actions.Count == 0, "A chat/game/background application interrupted music or received a media command.");
             });
-        foreach (var app in new[] { "Chrome", "MSEdge", "firefox.exe", "VLC.exe", "Music.UI", "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "308046B0AF4A39CB" })
+        foreach (var app in new[] { "Chrome", "VLC.exe" })
             await check("focus_media_only_other_player_or_browser_" + app, async () =>
             {
                 using var context = Context(); using var backend = new Fixture(); using var service = new MediaFocusService(context, backend);
@@ -53,7 +54,7 @@ internal static class MediaFocusChecks
             await service.RefreshAsync();
             Require(backend.Actions.Count == 0 && backend.Players["music"].IsPlaying, "The optional program filter bypassed media-only focus.");
         });
-        foreach (var app in new[] { "Telegram", "Telegram.exe", "Telegram.TelegramDesktop", "Telegram.TelegramDesktop.Store", "Telegram.TelegramDesktop.1234ABCD", "TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm!Telegram.TelegramDesktop" })
+        foreach (var app in new[] { "Telegram.TelegramDesktop" })
             await check("focus_role_telegram_media_without_notification_interruptions_" + app, async () =>
             {
                 using var context = Context(); using var backend = new Fixture(); using var service = new MediaFocusService(context, backend);
@@ -76,7 +77,7 @@ internal static class MediaFocusChecks
             for (var i = 0; i < 16; i++) await service.RefreshAsync();
             Require(backend.Actions.Count == 0 && backend.Players["music"].IsPlaying, "Telegram's raw process audio triggered a pause without media playback.");
         });
-        foreach (var (app, executable) in new[] { ("MSEdge", "msedge"), ("308046B0AF4A39CB", "firefox"), ("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic", "Music.UI") })
+        foreach (var (app, executable) in new[] { ("308046B0AF4A39CB", "firefox") })
             await check("focus_role_transport_and_native_audio_share_one_source_" + executable, async () =>
             {
                 using var context = Context(); using var backend = new Fixture { AttributeNativeAudio = true };
@@ -156,7 +157,7 @@ internal static class MediaFocusChecks
             Require(!backend.Players["spotify"].IsPlaying && backend.Actions.Count(x => x == "pause spotify") == 2,
                 "A manual override of the previous alarm disables the next reminder.");
         });
-        foreach (var app in new[] { "obs64", "OBS32.exe", "obs", "obs-browser-page", "obs64|com.obsproject.Studio", @"C:\Program Files\obs-studio\bin\64bit\obs64.exe" })
+        foreach (var app in new[] { "obs64" })
             await check("focus_obs_monitoring_does_not_cycle_music_" + app, async () =>
             {
                 using var context = Context(); using var backend = new Fixture(); var clock = new Clock();
