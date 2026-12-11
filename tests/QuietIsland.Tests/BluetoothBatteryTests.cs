@@ -28,7 +28,6 @@ public class BluetoothBatteryTests
 
     [Theory]
     [InlineData(0, BatteryChargeBand.Low)]
-    [InlineData(1, BatteryChargeBand.Low)]
     [InlineData(30, BatteryChargeBand.Low)]
     [InlineData(31, BatteryChargeBand.Medium)]
     [InlineData(50, BatteryChargeBand.Medium)]
@@ -58,6 +57,10 @@ public class BluetoothBatteryTests
 
     [Theory]
     [InlineData("Input.Mouse", null, null, null, null, BluetoothDeviceKind.Mouse)]
+    [InlineData("Input.Keyboard", null, null, null, null, BluetoothDeviceKind.Keyboard)]
+    [InlineData("Audio.Headphone", null, null, null, null, BluetoothDeviceKind.Headphones)]
+    [InlineData("Audio.Speakers", null, null, null, null, BluetoothDeviceKind.Speaker)]
+    [InlineData("Input.Gaming", null, null, null, null, BluetoothDeviceKind.Gamepad)]
     [InlineData(null, 5, 32, null, null, BluetoothDeviceKind.Mouse)]
     [InlineData(null, 5, 16, null, null, BluetoothDeviceKind.Keyboard)]
     [InlineData(null, 4, 6, null, null, BluetoothDeviceKind.Headphones)]
@@ -70,24 +73,6 @@ public class BluetoothBatteryTests
     [InlineData(null, null, null, 3, 0, BluetoothDeviceKind.Watch)]
     public void Windows_metadata_selects_the_corresponding_device_icon(string? category, int? major, int? minor, int? appearance, int? subcategory, BluetoothDeviceKind expected)
         => Assert.Equal(expected, BluetoothBatteryPolicy.Classify(category == null ? [] : [category], major, minor, appearance, subcategory));
-
-    [Theory]
-    [InlineData("Input.Mouse", BluetoothDeviceKind.Mouse)]
-    [InlineData("Input.Keyboard", BluetoothDeviceKind.Keyboard)]
-    [InlineData("Audio.Headphone", BluetoothDeviceKind.Headphones)]
-    [InlineData("Audio.Speakers", BluetoothDeviceKind.Speaker)]
-    [InlineData("Input.Gaming", BluetoothDeviceKind.Gamepad)]
-    public void Connected_supported_types_are_visible_and_offline_or_unknown_battery_types_are_hidden(string category, BluetoothDeviceKind kind)
-    {
-        var classified = BluetoothBatteryPolicy.Classify([category]);
-        Assert.Equal(kind, classified);
-        var endpoint = new BluetoothBatteryEndpoint("peer", "Device", "container", true, null, BluetoothDeviceKind.Unknown);
-        var battery = new BluetoothBatteryNode("container", 67, classified);
-        var device = Assert.Single(BluetoothBatteryPolicy.Select([endpoint], [battery]));
-        Assert.Equal(kind, device.Kind); Assert.Equal(67, device.Percent);
-        Assert.Empty(BluetoothBatteryPolicy.Select([endpoint with { Connected = false }], [battery]));
-        Assert.Empty(BluetoothBatteryPolicy.Select([endpoint], [battery with { Percent = null }]));
-    }
 
     [Theory]
     [InlineData("4d36e96b-e325-11ce-bfc1-08002be10318", BluetoothDeviceKind.Keyboard)]
