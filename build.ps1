@@ -1,4 +1,4 @@
-param([bool]$SelfContained = $true, [switch]$SkipTests, [switch]$Diagnose)
+param([bool]$SelfContained = $true, [switch]$SkipTests, [switch]$Diagnose, [switch]$Quick, [string]$Checks)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
@@ -13,6 +13,19 @@ if (-not (Test-Path -LiteralPath $islandDotnet)) {
         & '.\.tools\dotnet-install.ps1' -Channel '10.0' -InstallDir (Join-Path $PSScriptRoot '.tools\dotnet') -NoPath
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось установить локальный .NET SDK.' }
     }
+}
+# -Quick: only unit tests, no publish. -Checks <filter>: unit tests plus the desktop
+# checks whose names contain the filter, no publish. A full build runs everything.
+if ($Quick -or $Checks) {
+    & $islandDotnet test 'tests\QuietIsland.Tests\QuietIsland.Tests.csproj' -c Release --nologo -v minimal
+    if ($LASTEXITCODE -ne 0) { throw 'Тесты .NET не прошли.' }
+    if ($Checks) {
+        $env:QUIET_ISLAND_CHECK_FILTER = $Checks
+        try { & $islandDotnet run --project 'tests\QuietIsland.DesktopChecks\QuietIsland.DesktopChecks.csproj' -c Release --no-launch-profile }
+        finally { Remove-Item Env:QUIET_ISLAND_CHECK_FILTER -ErrorAction SilentlyContinue }
+        if ($LASTEXITCODE -ne 0) { throw 'Проверки не прошли.' }
+    }
+    return
 }
 if (-not $SkipTests) {
     & $islandDotnet test 'tests\QuietIsland.Tests\QuietIsland.Tests.csproj' -c Release --nologo -v minimal
