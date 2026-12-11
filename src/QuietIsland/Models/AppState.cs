@@ -60,6 +60,13 @@ public class AppSettings
     public bool ClickThrough { get; set; }
     public bool ClipboardEnabled { get; set; } = true;
     public int ClipboardLimit { get; set; } = 150;
+    public int ClipboardAutoClearMinutes { get; set; }
+    public static IReadOnlyDictionary<int, string> ClipboardClearIntervals { get; } = new Dictionary<int, string>
+    {
+        [0] = "Выключено", [15] = "Каждые 15 минут", [30] = "Каждые 30 минут",
+        [60] = "Раз в час", [360] = "Каждые 6 часов", [720] = "Каждые 12 часов",
+        [1440] = "Раз в день", [10080] = "Раз в неделю"
+    };
     public bool ClipboardAutoPaste { get; set; } = true;
     public bool HideInCapture { get; set; } = true;
     public bool HotkeyAltSpace { get; set; } = true;

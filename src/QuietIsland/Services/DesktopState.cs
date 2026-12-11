@@ -21,7 +21,7 @@ public sealed class DesktopState
         store = new(DirectoryPath);
         Data = store.Load();
         Data.Settings ??= new(); Data.Clipboard ??= []; Data.Shelf ??= []; Data.Notes ??= []; Data.Reminders ??= []; Data.Chat ??= []; Data.Launcher ??= []; Data.Colors ??= [];
-        ResetClipboardSession();
+        ClearUnpinnedClipboard();
         if (!Data.LauncherDefaultsInitialized)
         {
             var defaults = new (string Name, string Target)[] { ("Проводник", "explorer.exe"), ("Блокнот", "notepad.exe"), ("Калькулятор", "calc.exe"), ("Параметры Windows", "ms-settings:") };
@@ -34,6 +34,8 @@ public sealed class DesktopState
         if (Data.TimerEnd is { } timerEnd && Data.TimerDuration <= 0)
             Data.TimerDuration = Math.Max(1, Data.TimerPaused ? Data.TimerRemaining : (timerEnd - DateTimeOffset.Now).TotalSeconds);
         Data.Settings.ClipboardLimit = Math.Clamp(Data.Settings.ClipboardLimit, 20, 1000);
+        if (!AppSettings.ClipboardClearIntervals.ContainsKey(Data.Settings.ClipboardAutoClearMinutes))
+            Data.Settings.ClipboardAutoClearMinutes = 0;
         Data.Settings.BridgePort = Math.Clamp(Data.Settings.BridgePort, 1024, 65535);
         if (Data.Settings.AppearanceRevision < 2)
         {
@@ -74,7 +76,7 @@ public sealed class DesktopState
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Write("Installer appearance", e); }
     }
 
-    private void ResetClipboardSession()
+    internal void ClearUnpinnedClipboard()
     {
         Data.Clipboard.RemoveAll(x => !x.Pinned);
         var retained = Data.Clipboard.Where(x => x.ImagePath != null).Select(x => Path.GetFullPath(x.ImagePath!)).ToHashSet(StringComparer.OrdinalIgnoreCase);

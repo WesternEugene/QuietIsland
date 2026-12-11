@@ -459,6 +459,7 @@ public partial class MainWindow : Window
     {
         var now = DateTime.Now;
         UpdateRuntimeVisibility(now);
+        c.Clipboard.ClearIfDue(DateTimeOffset.UtcNow);
         var foreground = Native.GetForegroundWindow(); Native.GetWindowThreadProcessId(foreground, out var pid);
         if (pid != Environment.ProcessId && foreground != IntPtr.Zero) c.PasteTarget = foreground;
         UpdateCompact();

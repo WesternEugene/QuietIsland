@@ -114,6 +114,46 @@ internal static class PolishChecks
             Require(buttons.Any(x => Equals(x.ToolTip, "Открепить")), "Pinned entry has no explicit Unpin action.");
             Require(!buttons.Any(x => Equals(x.ToolTip, "")), "Clipboard has an empty tooltip.");
             Require(!buttons.Any(x => Descendants(x).OfType<Button>().Any()), "Clipboard actions are nested in the paste button.");
+            var clear = buttons.Single(x => Descendants(x).OfType<TextBlock>().Any(label => label.Text == "Очистить"));
+            Require(!clear.IsEnabled, "Clear is active with only pinned entries.");
+            context.State.Data.Clipboard.AddRange([new() { Text = "visible" }, new() { Text = "hidden" }]);
+            var filter = Descendants(view).OfType<TextBox>().Single();
+            filter.Text = "visible";
+            Require(clear.IsEnabled, "Clear is disabled for temporary entries.");
+            clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Require(context.State.Data.Clipboard is [{ Pinned: true }] && filter.Text == "" && !clear.IsEnabled,
+                "Quick clear did not remove the entire temporary history and reveal the pin.");
+            return Task.CompletedTask;
+        });
+        await check("polish_clipboard_daily_cleanup", () =>
+        {
+            using var context = new IslandContext(Path.Combine(Path.GetTempPath(), "island-clip-daily-" + Guid.NewGuid().ToString("N")));
+            var main = new QuietIsland.MainWindow(context, true);
+            try
+            {
+                using var settings = new SettingsView(context, main);
+                settings.SelectCategory("Буфер и клавиши");
+                settings.Measure(new(650, 550)); settings.Arrange(new(0, 0, 650, 550)); settings.UpdateLayout();
+                var interval = Descendants(settings).OfType<ComboBox>().Single(x => x.Items.Contains("Раз в день"));
+                Require(Equals(interval.SelectedItem, "Выключено"), "Clipboard cleanup should be opt-in.");
+                interval.SelectedItem = "Раз в день";
+            }
+            finally { main.Close(); }
+            var directory = context.State.DirectoryPath;
+            Require(new DesktopState(directory).Data.Settings.ClipboardAutoClearMinutes == 1440, "Daily cleanup was not saved.");
+            var folder = Directory.CreateDirectory(Path.Combine(directory, "clipboard")).FullName;
+            var temporary = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".png");
+            var pinned = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".png");
+            var source = Path.Combine(directory, "original.png");
+            foreach (var path in new[] { temporary, pinned, source }) File.WriteAllBytes(path, [1]);
+            context.State.Data.Clipboard.AddRange([new() { Kind = "image", ImagePath = temporary },
+                new() { Kind = "image", ImagePath = pinned, Pinned = true }, new() { Kind = "files", Files = [source] }]);
+            var start = DateTimeOffset.UtcNow;
+            context.Clipboard.ClearIfDue(start);
+            Require(context.State.Data.Clipboard.Count == 3, "Selecting a period erased clipboard history immediately.");
+            context.Clipboard.ClearIfDue(start.AddDays(1));
+            Require(context.State.Data.Clipboard is [{ Pinned: true }] && !File.Exists(temporary) && File.Exists(pinned) && File.Exists(source),
+                "Daily cleanup must remove only unpinned entries and their cached images.");
             return Task.CompletedTask;
         });
         await check("polish_music_routes_to_home", () =>

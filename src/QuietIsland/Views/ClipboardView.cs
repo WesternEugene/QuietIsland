@@ -8,10 +8,27 @@ namespace QuietIsland.Views;
 public sealed class ClipboardView : IslandView
 {
     private readonly TextBox filter = Ui.Input("Поиск в буфере обмена");
+    private readonly Button clear;
     private readonly StackPanel rows = new();
     public ClipboardView(IslandContext context) : base(context)
     {
-        var root = new DockPanel(); var top = Ui.Stack(filter); DockPanel.SetDock(top, Dock.Top); root.Children.Add(top); root.Children.Add(Ui.Scroll(rows)); Content = root;
+        var root = new DockPanel();
+        var top = new DockPanel();
+        clear = Ui.Button("", () => { C.Clipboard.ClearHistory(); filter.Clear(); },
+            tip: "Удалить все незакреплённые записи из истории, включая скрытые поиском");
+        var label = Ui.Text("Очистить", 12);
+        label.Margin = new Thickness(6, 0, 0, 0);
+        clear.Content = new StackPanel { Orientation = Orientation.Horizontal, Children = { Icons.Colored("trash", 16), label } };
+        System.Windows.Automation.AutomationProperties.SetName(clear, "Очистить историю без закреплённых записей");
+        clear.Margin = new Thickness(8, 5, 0, 8);
+        clear.Height = filter.Height;
+        DockPanel.SetDock(clear, Dock.Right);
+        top.Children.Add(clear);
+        top.Children.Add(filter);
+        DockPanel.SetDock(top, Dock.Top);
+        root.Children.Add(top);
+        root.Children.Add(Ui.Scroll(rows));
+        Content = root;
         filter.TextChanged += (_, _) => Build(); C.Clipboard.Changed += Changed; Build();
     }
     private void Changed() => Dispatcher.InvokeAsync(Build);
@@ -19,7 +36,9 @@ public sealed class ClipboardView : IslandView
     private void Build()
     {
         if (Disposed) return; rows.Children.Clear();
+        clear.IsEnabled = C.State.Data.Clipboard.Any(x => !x.Pinned);
         var clips = C.State.Data.Clipboard.Where(x => x.Preview.Contains(filter.Text, StringComparison.CurrentCultureIgnoreCase)).OrderByDescending(x => x.Pinned).ToList();
+        if (clips.Count == 0 && filter.Text.Length > 0) { rows.Children.Add(Ui.Empty("▤", "Ничего не найдено", "Измените запрос или очистите строку поиска.")); return; }
         if (clips.Count == 0) { rows.Children.Add(Ui.Empty("▤", "История начнётся с копирования", "Текст, картинки и файлы хранятся на этом компьютере. Клик по записи возвращает её в окно, где вы печатали.")); return; }
         // Keep decoded previews and WPF elements bounded even with a large history.
         var shown = 0;

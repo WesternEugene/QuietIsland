@@ -4,20 +4,41 @@ using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using QuietIsland.Core;
 using QuietIsland.Models;
 
 namespace QuietIsland.Services;
 
 public sealed class ClipboardService(DesktopState state)
 {
+    private readonly ClipboardClearSchedule schedule = new();
     private bool writing;
     private uint? capturedSequence;
     private string? imageHash;
     private ClipEntry? lastImage;
     public event Action? Changed;
+    public void ClearIfDue(DateTimeOffset now)
+    {
+        if (schedule.IsDue(state.Data.Settings.ClipboardAutoClearMinutes, now)) ClearHistory(now);
+    }
+
+    public void ClearHistory() => ClearHistory(DateTimeOffset.UtcNow);
+
+    private void ClearHistory(DateTimeOffset now)
+    {
+        schedule.Restart(state.Data.Settings.ClipboardAutoClearMinutes, now);
+        if (!state.Data.Clipboard.Any(x => !x.Pinned)) return;
+        state.ClearUnpinnedClipboard();
+        if (lastImage is { Pinned: false }) { lastImage = null; imageHash = null; }
+        state.Touch();
+        Changed?.Invoke();
+    }
+
     public void Capture()
     {
         if (writing || !state.Data.Settings.ClipboardEnabled) return;
+        // After sleep a new copy can arrive before the first window tick.
+        ClearIfDue(DateTimeOffset.UtcNow);
         var sequence = Native.GetClipboardSequenceNumber();
         if (capturedSequence == sequence) return;
         if (new[] { "keepass", "bitwarden", "1password", "keeper" }.Any(x => Native.ForegroundProcess().Contains(x, StringComparison.OrdinalIgnoreCase))) return;
